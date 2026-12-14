@@ -12,12 +12,18 @@ export function MapLibreMap({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const gpsMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const originMarkerRef = useRef<maplibregl.Marker | null>(null);
   const destMarkerRef = useRef<maplibregl.Marker | null>(null);
   const placeMarkersRef = useRef<maplibregl.Marker[]>([]);
   const activeStyleRef = useRef<string | null>(null);
+  const styleReadyRef = useRef<boolean>(false);
+  const onMapClickRef = useRef(onMapClick);
+  onMapClickRef.current = onMapClick;
   const [mapNotice, setMapNotice] = useState<string | null>(null);
 
   const currentFix = useNavStore((s) => s.currentFix);
+  const originMode = useNavStore((s) => s.originMode);
+  const selectedOrigin = useNavStore((s) => s.selectedOrigin);
   const selectedDestination = useNavStore((s) => s.selectedDestination);
   const primaryRoute = useNavStore((s) => s.primaryRoute);
   const alternativeRoutes = useNavStore((s) => s.alternativeRoutes);
@@ -25,7 +31,9 @@ export function MapLibreMap({
   const flyToTarget = useNavStore((s) => s.flyToTarget);
   const mapStyle = useNavStore((s) => s.mapStyle);
   const mapConfig = useNavStore((s) => s.mapConfig);
+  const mapPickTarget = useNavStore((s) => s.mapPickTarget);
   const setSelectedDestination = useNavStore((s) => s.setSelectedDestination);
+  const setFollowUser = useNavStore((s) => s.setFollowUser);
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -36,6 +44,7 @@ export function MapLibreMap({
 
     const styleUrl = mapProvider.styles[mapStyle] ?? mapProvider.styles.default;
     activeStyleRef.current = styleUrl;
+    styleReadyRef.current = false;
 
     const map = new maplibregl.Map({
       container: containerRef.current,
@@ -65,14 +74,22 @@ export function MapLibreMap({
     });
 
     map.on("style.load", () => {
+      styleReadyRef.current = true;
       setMapNotice(null);
       const state = useNavStore.getState();
       syncRouteLayers(map, state.primaryRoute, state.alternativeRoutes);
     });
 
+    // Stop-following mode automatically when the user pans the map manually
+    map.on("dragstart", () => {
+      if (useNavStore.getState().followUser) {
+        setFollowUser(false);
+      }
+    });
+
     map.on("click", (ev) => {
       const { lng, lat } = ev.lngLat;
-      onMapClick?.(lat, lng);
+      onMapClickRef.current?.(lat, lng);
     });
 
     mapRef.current = map;
@@ -80,6 +97,7 @@ export function MapLibreMap({
     return () => {
       placeMarkersRef.current.forEach((m) => m.remove());
       gpsMarkerRef.current?.remove();
+      originMarkerRef.current?.remove();
       destMarkerRef.current?.remove();
       map.remove();
       mapRef.current = null;
@@ -92,6 +110,7 @@ export function MapLibreMap({
     const styleUrl = mapProvider.styles[mapStyle] ?? mapProvider.styles.default;
     if (!map || activeStyleRef.current === styleUrl) return;
     activeStyleRef.current = styleUrl;
+    styleReadyRef.current = false;
     map.setStyle(styleUrl);
   }, [mapStyle]);
 
@@ -99,6 +118,7 @@ export function MapLibreMap({
     const map = mapRef.current;
     if (!map || !activeStyleRef.current) return;
     setMapNotice(null);
+    styleReadyRef.current = false;
     map.setStyle(activeStyleRef.current);
   };
 
@@ -114,23 +134,59 @@ export function MapLibreMap({
     });
   }, [flyToTarget]);
 
-  // GPS marker updates
+  // Blue marker: Current GPS position
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !currentFix) return;
     if (!gpsMarkerRef.current) {
       const el = document.createElement("div");
+      el.title = "Current GPS Position";
       el.className =
         "h-4 w-4 rounded-full border-2 border-white bg-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.95)]";
       gpsMarkerRef.current = new maplibregl.Marker({ element: el })
         .setLngLat([currentFix.lon, currentFix.lat])
+        .setPopup(
+          new maplibregl.Popup({ offset: 14 }).setText(
+            `Current GPS (±${Math.round(currentFix.accuracy)} m)`
+          )
+        )
         .addTo(map);
     } else {
       gpsMarkerRef.current.setLngLat([currentFix.lon, currentFix.lat]);
     }
   }, [currentFix]);
 
-  // Destination marker
+  // Green marker: Starting position (Origin)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const effectiveOrigin =
+      originMode === "my_location"
+        ? currentFix
+          ? { label: "My Current Location", coord: { lat: currentFix.lat, lon: currentFix.lon } }
+          : null
+        : selectedOrigin;
+
+    if (!effectiveOrigin) {
+      originMarkerRef.current?.remove();
+      originMarkerRef.current = null;
+      return;
+    }
+
+    if (!originMarkerRef.current) {
+      originMarkerRef.current = new maplibregl.Marker({ color: "#10b981" })
+        .setLngLat([effectiveOrigin.coord.lon, effectiveOrigin.coord.lat])
+        .setPopup(new maplibregl.Popup({ offset: 18 }).setText(`Start: ${effectiveOrigin.label}`))
+        .addTo(map);
+    } else {
+      originMarkerRef.current.setLngLat([effectiveOrigin.coord.lon, effectiveOrigin.coord.lat]);
+      originMarkerRef.current.setPopup(
+        new maplibregl.Popup({ offset: 18 }).setText(`Start: ${effectiveOrigin.label}`)
+      );
+    }
+  }, [currentFix, originMode, selectedOrigin]);
+
+  // Red marker: Destination
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -143,7 +199,7 @@ export function MapLibreMap({
       destMarkerRef.current = new maplibregl.Marker({ color: "#f43f5e" })
         .setLngLat([selectedDestination.coord.lon, selectedDestination.coord.lat])
         .setPopup(
-          new maplibregl.Popup({ offset: 18 }).setText(selectedDestination.label)
+          new maplibregl.Popup({ offset: 18 }).setText(`Destination: ${selectedDestination.label}`)
         )
         .addTo(map);
     } else {
@@ -151,6 +207,9 @@ export function MapLibreMap({
         selectedDestination.coord.lon,
         selectedDestination.coord.lat,
       ]);
+      destMarkerRef.current.setPopup(
+        new maplibregl.Popup({ offset: 18 }).setText(`Destination: ${selectedDestination.label}`)
+      );
     }
   }, [selectedDestination]);
 
@@ -158,7 +217,7 @@ export function MapLibreMap({
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
-    if (map.isStyleLoaded()) {
+    if (map.isStyleLoaded() || styleReadyRef.current) {
       syncRouteLayers(map, primaryRoute, alternativeRoutes);
     }
     if (primaryRoute?.geometry?.coordinates?.length) {
@@ -167,7 +226,7 @@ export function MapLibreMap({
         (b, c) => b.extend(c as [number, number]),
         new maplibregl.LngLatBounds(coords[0], coords[0])
       );
-      map.fitBounds(bounds, { padding: 70, maxZoom: 15, duration: 800 });
+      map.fitBounds(bounds, { padding: 75, maxZoom: 15, duration: 800 });
     }
   }, [primaryRoute, alternativeRoutes]);
 
@@ -183,7 +242,7 @@ export function MapLibreMap({
       el.type = "button";
       el.title = place.name;
       el.className =
-        "h-3.5 w-3.5 rounded-full border border-white bg-emerald-400 shadow hover:scale-125 transition-transform cursor-pointer";
+        "h-3.5 w-3.5 rounded-full border border-white bg-amber-400 shadow hover:scale-125 transition-transform cursor-pointer";
       el.onclick = (e) => {
         e.stopPropagation();
         setSelectedDestination({
@@ -205,7 +264,15 @@ export function MapLibreMap({
 
   return (
     <div className="relative h-full w-full">
-      <div ref={containerRef} className="h-full w-full" />
+      <div
+        ref={containerRef}
+        className={`h-full w-full ${mapPickTarget ? "cursor-crosshair" : ""}`}
+      />
+      {mapPickTarget === "origin" && (
+        <div className="pointer-events-none absolute left-1/2 top-4 z-20 -translate-x-1/2 rounded-full border border-emerald-500/50 bg-slate-950/90 px-3 py-1 text-xs font-medium text-emerald-300 shadow-lg">
+          Click anywhere on the map to set Starting Position
+        </div>
+      )}
       {mapNotice && (
         <div
           role="alert"

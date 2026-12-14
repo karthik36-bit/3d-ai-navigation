@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useRef } from "react";
+import {
+  clearWatchPosition,
+  filterGpsFix,
+  isGeolocationSupported,
+  mapGeolocationError,
+  startWatchPosition,
+} from "@/services/gpsService";
 import { useNavStore } from "@/stores/useNavStore";
 import type { GpsFix } from "@/types/navigation";
-import { isValidGpsFix } from "@/utils/geo";
 
 const SIGNAL_TIMEOUT_MS = 25_000;
 const MIN_DISPATCH_INTERVAL_MS = 1_000;
@@ -13,9 +19,9 @@ export function useGeolocation() {
   const lastDispatchTsRef = useRef<number>(0);
 
   const gpsStatus = useNavStore((s) => s.gpsStatus);
+  const gpsError = useNavStore((s) => s.gpsError);
   const setGpsStatus = useNavStore((s) => s.setGpsStatus);
   const setCurrentFix = useNavStore((s) => s.setCurrentFix);
-  const followUser = useNavStore((s) => s.followUser);
   const flyTo = useNavStore((s) => s.flyTo);
 
   const clearTimers = useCallback(() => {
@@ -36,16 +42,35 @@ export function useGeolocation() {
   }, [clearTimers, setGpsStatus]);
 
   const stopTracking = useCallback(() => {
-    if (watchIdRef.current !== null && "geolocation" in navigator) {
-      navigator.geolocation.clearWatch(watchIdRef.current);
-      watchIdRef.current = null;
-    }
+    clearWatchPosition(watchIdRef.current);
+    watchIdRef.current = null;
     clearTimers();
     setGpsStatus("idle", null);
   }, [clearTimers, setGpsStatus]);
 
+  const applyAcceptedFix = useCallback(
+    (fix: GpsFix) => {
+      setGpsStatus("active", null);
+      setCurrentFix(fix);
+
+      const state = useNavStore.getState();
+      // Only sync origin when the user is in "My Current Location" mode; never overwrite manual origin
+      if (state.originMode === "my_location") {
+        state.setSelectedOrigin({
+          label: "My Current Location",
+          coord: { lat: fix.lat, lon: fix.lon },
+        });
+      }
+
+      if (state.followUser) {
+        flyTo(fix.lat, fix.lon);
+      }
+    },
+    [flyTo, setCurrentFix, setGpsStatus]
+  );
+
   const startTracking = useCallback(() => {
-    if (!("geolocation" in navigator)) {
+    if (!isGeolocationSupported()) {
       setGpsStatus("unsupported", "Browser Geolocation API is not supported on this device.");
       return;
     }
@@ -54,19 +79,11 @@ export function useGeolocation() {
     setGpsStatus("requesting", null);
     armSignalWatchdog();
 
-    watchIdRef.current = navigator.geolocation.watchPosition(
-      (position) => {
+    watchIdRef.current = startWatchPosition(
+      (fix) => {
         const now = Date.now();
-        const fix: GpsFix = {
-          lat: position.coords.latitude,
-          lon: position.coords.longitude,
-          accuracy: position.coords.accuracy,
-          speed: position.coords.speed,
-          heading: position.coords.heading,
-          timestamp: position.timestamp || now,
-        };
-
-        if (!isValidGpsFix(lastAcceptedFixRef.current, fix)) {
+        const check = filterGpsFix(lastAcceptedFixRef.current, fix);
+        if (!check.accepted) {
           return;
         }
 
@@ -77,38 +94,42 @@ export function useGeolocation() {
           return;
         }
         lastDispatchTsRef.current = now;
-
-        setGpsStatus("active", null);
-        setCurrentFix(fix);
-        if (followUser) {
-          flyTo(fix.lat, fix.lon);
-        }
+        applyAcceptedFix(fix);
       },
       (err) => {
         clearTimers();
-        if (err.code === err.PERMISSION_DENIED) {
-          setGpsStatus("denied", "Location permission denied. Enable GPS permission in browser settings.");
-          if (watchIdRef.current !== null) {
-            navigator.geolocation.clearWatch(watchIdRef.current);
-            watchIdRef.current = null;
-          }
-        } else if (err.code === err.POSITION_UNAVAILABLE) {
-          setGpsStatus("signal_lost", "GPS position unavailable.");
-        } else {
-          setGpsStatus("signal_lost", "GPS signal timed out while acquiring fix.");
+        const mapped = mapGeolocationError(err);
+        setGpsStatus(mapped.status, mapped.message);
+        if (mapped.stopWatching && watchIdRef.current !== null) {
+          clearWatchPosition(watchIdRef.current);
+          watchIdRef.current = null;
         }
-      },
-      {
-        enableHighAccuracy: true,
-        maximumAge: 3000,
-        timeout: 15000,
       }
     );
-  }, [armSignalWatchdog, clearTimers, flyTo, followUser, setCurrentFix, setGpsStatus]);
+  }, [applyAcceptedFix, armSignalWatchdog, clearTimers, setGpsStatus]);
 
   const requestCurrentLocation = useCallback((): Promise<GpsFix> => {
     const existingFix = useNavStore.getState().currentFix;
-    if (existingFix) return Promise.resolve(existingFix);
+    if (existingFix) {
+      if (useNavStore.getState().originMode === "my_location") {
+        useNavStore.getState().setSelectedOrigin({
+          label: "My Current Location",
+          coord: { lat: existingFix.lat, lon: existingFix.lon },
+        });
+      }
+      return Promise.resolve(existingFix);
+    }
+
+    if (!isGeolocationSupported()) {
+      const msg = "Browser Geolocation API is not supported on this device.";
+      setGpsStatus("unsupported", msg);
+      return Promise.reject(new Error(msg));
+    }
+
+    // Reset prior denied/signal_lost state when user explicitly retries
+    if (watchIdRef.current === null) {
+      lastDispatchTsRef.current = 0;
+    }
 
     return new Promise((resolve, reject) => {
       let timeoutId = 0;
@@ -126,12 +147,12 @@ export function useGeolocation() {
         if (state.currentFix) {
           finish(undefined, state.currentFix);
         } else if (state.gpsStatus === "denied" || state.gpsStatus === "unsupported") {
-          finish(new Error(state.gpsError || "Location permission is required for nearby search."));
+          finish(new Error(state.gpsError || "Location permission denied."));
         }
       };
       unsubscribe = useNavStore.subscribe((state) => handleState(state));
       timeoutId = window.setTimeout(
-        () => finish(new Error("Could not get a GPS fix. Enable location services and try again.")),
+        () => finish(new Error("Could not acquire a GPS fix. Check location permissions or enter a starting address.")),
         20_000
       );
       try {
@@ -145,19 +166,19 @@ export function useGeolocation() {
         );
       }
     });
-  }, [startTracking]);
+  }, [setGpsStatus, startTracking]);
 
   useEffect(() => {
     return () => {
-      if (watchIdRef.current !== null && "geolocation" in navigator) {
-        navigator.geolocation.clearWatch(watchIdRef.current);
-      }
+      clearWatchPosition(watchIdRef.current);
+      watchIdRef.current = null;
       clearTimers();
     };
   }, [clearTimers]);
 
   return {
     gpsStatus,
+    gpsError,
     startTracking,
     requestCurrentLocation,
     stopTracking,

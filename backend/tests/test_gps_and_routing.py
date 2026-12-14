@@ -142,3 +142,13 @@ def test_navigation_start_defaults_to_preview(client):
 
     assert response.status_code == 200
     assert response.json()["status"] == "preview"
+
+
+def test_walking_and_cycling_never_fallback_to_public_car_osrm():
+    from app.services.routing_service import _profile_endpoint_candidates
+
+    for mode in ("walking", "cycling"):
+        candidates = _profile_endpoint_candidates(mode)
+        assert len(candidates) >= 1
+        assert all("router.project-osrm.org" not in url for url, _ in candidates)
+

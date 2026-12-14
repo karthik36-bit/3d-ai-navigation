@@ -110,14 +110,15 @@ export function MapControls({
               flyTo(currentFix.lat, currentFix.lon, 16);
             }
           }}
-          title="Follow my live location"
+          title={followUser ? "Stop following my live location" : "Follow my live location"}
+          aria-pressed={followUser}
           className={cn(
             "border-slate-700 bg-[#0f172a]/90",
             followUser && "border-sky-500/60 text-sky-300"
           )}
         >
           <LocateFixed className="h-3.5 w-3.5" />
-          <span className="hidden md:inline">Follow</span>
+          <span className="hidden md:inline">{followUser ? "Following" : "Follow GPS"}</span>
         </Button>
 
         {currentFix && (

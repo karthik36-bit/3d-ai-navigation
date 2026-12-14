@@ -1,5 +1,11 @@
 import { apiFetch } from "@/services/apiClient";
-import type { Coordinate, NavigationStatus, RouteProfile, VisualizationMode } from "@/types/navigation";
+import type {
+  Coordinate,
+  NavigationStatus,
+  OriginMode,
+  RouteProfile,
+  VisualizationMode,
+} from "@/types/navigation";
 
 export interface AssistantChatPayload {
   message: string;
@@ -7,6 +13,9 @@ export interface AssistantChatPayload {
   context: {
     current_location: Coordinate | null;
     gps_accuracy_m: number | null;
+    origin_mode: OriginMode;
+    active_origin_label: string | null;
+    active_origin: Coordinate | null;
     visualization_mode: VisualizationMode;
     active_session_id: string | null;
     navigation_status: NavigationStatus;

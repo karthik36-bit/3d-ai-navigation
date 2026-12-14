@@ -8,10 +8,11 @@ import { useVoiceAssistant } from "@/hooks/useVoiceAssistant";
 import { sendAssistantChat } from "@/services/assistantService";
 import { useNavStore } from "@/stores/useNavStore";
 import type {
+  GeocodingResult,
   ImagerySearchResponse,
+  OriginMode,
   PlaceCategory,
   PlaceItem,
-  GeocodingResult,
   RouteOption,
   RouteProfile,
   VisualizationMode,
@@ -19,10 +20,10 @@ import type {
 import { formatDistance, formatDuration } from "@/utils/format";
 
 const QUICK_PROMPTS = [
+  "Navigate from Madurai to Coimbatore",
   "Find the nearest hospital",
-  "Find petrol stations near me",
   "Switch to 3D City mode",
-  "Find street-level imagery here",
+  "Use walking mode",
 ];
 
 export function AIChatPanel({
@@ -54,6 +55,46 @@ export function AIChatPanel({
         const type = action.type;
         if (type === "change_mode" && typeof action.mode === "string") {
           store.setVisualizationMode(action.mode as VisualizationMode);
+        } else if (type === "change_travel_mode" && typeof action.profile === "string") {
+          store.setTravelProfile(action.profile as RouteProfile);
+        } else if (type === "set_origin") {
+          const mode = (action.origin_mode as OriginMode) || "search";
+          const origin = action.origin as { lat: number; lon: number } | undefined;
+          const label = String(action.origin_label || "Starting Position");
+          store.setOriginMode(mode);
+          if (origin) {
+            store.setSelectedOrigin({ label, coord: origin });
+          }
+        } else if (type === "set_destination") {
+          const dest = action.destination as { lat: number; lon: number } | undefined;
+          const label = String(action.destination_label || "Destination");
+          if (dest) {
+            store.setSelectedDestination({ label, coord: dest });
+          }
+        } else if (type === "swap_origin_destination") {
+          const origin = action.origin as { lat: number; lon: number } | undefined;
+          const dest = action.destination as { lat: number; lon: number } | undefined;
+          const route = action.route as RouteOption | undefined;
+          const alts = Array.isArray(action.alternatives)
+            ? (action.alternatives as RouteOption[])
+            : [];
+          store.setOriginMode((action.origin_mode as OriginMode) || "search");
+          if (origin) {
+            store.setSelectedOrigin({
+              label: String(action.origin_label || "Starting Position"),
+              coord: origin,
+            });
+          }
+          if (dest) {
+            store.setSelectedDestination({
+              label: String(action.destination_label || "Destination"),
+              coord: dest,
+            });
+          }
+          if (route) {
+            store.setRoutes(route, alts);
+            store.setNavigationState({ navigationStatus: "preview", navigationError: null });
+          }
         } else if (type === "set_search_results" && Array.isArray(action.results)) {
           store.setSearchQuery(typeof action.query === "string" ? action.query : "");
           store.setSearchResults(action.results as GeocodingResult[]);
@@ -69,11 +110,25 @@ export function AIChatPanel({
           }
         } else if (type === "preview_route" && action.route) {
           const route = action.route as RouteOption;
-          const dest = action.destination as { lat: number; lon: number };
+          const origin = action.origin as { lat: number; lon: number } | undefined;
+          const dest = action.destination as { lat: number; lon: number } | undefined;
           const label = String(action.destination_label || route.summary);
-          store.setSelectedDestination({ label, coord: dest });
-          store.setRoutes(route, []);
-          store.setNavigationState({ navigationStatus: "preview" });
+          if (origin) {
+            store.setOriginMode((action.origin_mode as OriginMode) || store.originMode);
+            store.setSelectedOrigin({
+              label: String(action.origin_label || "Starting Position"),
+              coord: origin,
+            });
+          }
+          if (dest) {
+            store.setSelectedDestination({ label, coord: dest });
+          }
+          store.setTravelProfile(route.profile);
+          const alts = Array.isArray(action.alternatives)
+            ? (action.alternatives as RouteOption[])
+            : [];
+          store.setRoutes(route, alts);
+          store.setNavigationState({ navigationStatus: "preview", navigationError: null });
         } else if (type === "set_alternative_routes" && Array.isArray(action.routes)) {
           const routes = action.routes as RouteOption[];
           if (routes.length) {
@@ -96,10 +151,16 @@ export function AIChatPanel({
             selectedImage: imagery.images[0] ?? null,
           });
           store.setRightPanelTab("streetview");
+        } else if (type === "request_location") {
+          try {
+            await onRequestLocation();
+          } catch {
+            // Permission denial or GPS error is already surfaced in GPS status
+          }
         }
       }
     },
-    [onConfirmStartNavigation, onStopNavigation]
+    [onConfirmStartNavigation, onRequestLocation, onStopNavigation]
   );
 
   const sendMessage = useCallback(
@@ -127,13 +188,36 @@ export function AIChatPanel({
 
       try {
         let st = useNavStore.getState();
+        const needsGps =
+          /\b(nearest|near me|near my location|around me|nearby|current location|my location|from here)\b/i.test(
+            trimmed
+          );
         if (
           !st.currentFix &&
-          /\b(nearest|near me|near my location|around me|nearby)\b/i.test(trimmed)
+          needsGps &&
+          st.gpsStatus !== "denied" &&
+          st.gpsStatus !== "unsupported"
         ) {
-          await onRequestLocation();
+          try {
+            await onRequestLocation();
+          } catch {
+            // Let the AI know GPS was unavailable/denied via context
+          }
           st = useNavStore.getState();
         }
+
+        const effectiveOrigin =
+          st.originMode === "my_location"
+            ? st.currentFix
+              ? { lat: st.currentFix.lat, lon: st.currentFix.lon }
+              : null
+            : st.selectedOrigin?.coord ?? null;
+        const effectiveOriginLabel =
+          st.originMode === "my_location"
+            ? st.currentFix
+              ? "My Current Location"
+              : null
+            : st.selectedOrigin?.label ?? null;
 
         const res = await sendAssistantChat({
           message: trimmed,
@@ -143,6 +227,9 @@ export function AIChatPanel({
               ? { lat: st.currentFix.lat, lon: st.currentFix.lon }
               : null,
             gps_accuracy_m: st.currentFix?.accuracy ?? null,
+            origin_mode: st.originMode,
+            active_origin_label: effectiveOriginLabel,
+            active_origin: effectiveOrigin,
             visualization_mode: st.visualizationMode,
             active_session_id: st.navigationSessionId,
             navigation_status: st.navigationStatus,
@@ -158,11 +245,22 @@ export function AIChatPanel({
         });
 
         await applyUiActions(res.ui_actions);
-        const searchResults = res.tool_calls.find(
-          (tool) => tool.tool_name === "search_destination" && tool.success
-        )?.data.results;
-        if (Array.isArray(searchResults)) {
-          setDestinationCandidates(searchResults as GeocodingResult[]);
+
+        const hasPreviewRoute = res.ui_actions.some(
+          (a) => a.type === "preview_route" || a.type === "swap_origin_destination"
+        );
+        if (!hasPreviewRoute) {
+          const searchResults = [...res.tool_calls]
+            .reverse()
+            .find(
+              (tool) =>
+                (tool.tool_name === "search_location" ||
+                  tool.tool_name === "search_destination") &&
+                tool.success
+            )?.data.results;
+          if (Array.isArray(searchResults) && searchResults.length > 0) {
+            setDestinationCandidates(searchResults as GeocodingResult[]);
+          }
         }
 
         if (res.requires_confirmation && res.pending_action) {
@@ -260,13 +358,16 @@ export function AIChatPanel({
       {destinationCandidates.length > 0 && (
         <div className="max-h-40 shrink-0 space-y-1 overflow-y-auto rounded-lg border border-sky-500/30 bg-slate-900/80 p-2">
           <p className="text-[10px] font-semibold uppercase tracking-wide text-sky-300">
-            Destination matches
+            Select matching destination
           </p>
           {destinationCandidates.slice(0, 5).map((item) => (
             <button
               key={item.place_id}
               type="button"
-              onClick={() => void onSelectDestination(item)}
+              onClick={() => {
+                setDestinationCandidates([]);
+                void onSelectDestination(item);
+              }}
               className="block w-full rounded-md px-2 py-1.5 text-left hover:bg-slate-800"
             >
               <span className="block truncate text-xs font-medium text-slate-100">{item.name}</span>

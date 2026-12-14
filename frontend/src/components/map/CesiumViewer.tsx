@@ -18,10 +18,13 @@ export function CesiumViewer({
   const viewerRef = useRef<Cesium.Viewer | null>(null);
   const routeEntityRef = useRef<Cesium.Entity | null>(null);
   const gpsEntityRef = useRef<Cesium.Entity | null>(null);
+  const originEntityRef = useRef<Cesium.Entity | null>(null);
   const destEntityRef = useRef<Cesium.Entity | null>(null);
   const [cesiumNotice, setCesiumNotice] = useState<string | null>(null);
 
   const currentFix = useNavStore((s) => s.currentFix);
+  const originMode = useNavStore((s) => s.originMode);
+  const selectedOrigin = useNavStore((s) => s.selectedOrigin);
   const selectedDestination = useNavStore((s) => s.selectedDestination);
   const primaryRoute = useNavStore((s) => s.primaryRoute);
   const flyToTarget = useNavStore((s) => s.flyToTarget);
@@ -226,6 +229,44 @@ export function CesiumViewer({
       },
     });
   }, [currentFix]);
+
+  // Green origin pin in 3D
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer || viewer.isDestroyed()) return;
+    if (originEntityRef.current) {
+      viewer.entities.remove(originEntityRef.current);
+      originEntityRef.current = null;
+    }
+    const effectiveOrigin =
+      originMode === "my_location"
+        ? currentFix
+          ? { label: "My Current Location", coord: { lat: currentFix.lat, lon: currentFix.lon } }
+          : null
+        : selectedOrigin;
+    if (!effectiveOrigin) return;
+    originEntityRef.current = viewer.entities.add({
+      position: Cesium.Cartesian3.fromDegrees(
+        effectiveOrigin.coord.lon,
+        effectiveOrigin.coord.lat,
+        18
+      ),
+      point: {
+        pixelSize: 13,
+        color: Cesium.Color.fromCssColorString("#10b981"),
+        outlineColor: Cesium.Color.WHITE,
+        outlineWidth: 2,
+        heightReference: Cesium.HeightReference.RELATIVE_TO_GROUND,
+      },
+      label: {
+        text: `Start: ${effectiveOrigin.label}`,
+        font: "12px sans-serif",
+        pixelOffset: new Cesium.Cartesian2(0, -22),
+        fillColor: Cesium.Color.WHITE,
+        showBackground: true,
+      },
+    });
+  }, [currentFix, originMode, selectedOrigin]);
 
   // Destination pin in 3D
   useEffect(() => {

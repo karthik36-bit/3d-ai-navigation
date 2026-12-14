@@ -37,23 +37,33 @@ def _format_maneuver_instruction(step: dict) -> str:
     return f"{base} onto {road_name}" if road_name else base
 
 
+def _is_public_project_osrm_demo(base_url: str) -> bool:
+    return "router.project-osrm.org" in base_url.lower()
+
+
 def _profile_endpoint_candidates(profile: RouteProfile) -> List[Tuple[str, str]]:
     """Return ordered (base_url, osrm_profile_name) candidates for the requested travel mode."""
     settings = get_settings()
     if profile == "driving":
-        return [
+        candidates: List[Tuple[str, str]] = [
             (settings.OSRM_BASE_URL.rstrip("/"), "driving"),
             (settings.OSRM_DRIVING_URL.rstrip("/"), "driving"),
         ]
+        return [(url, p) for url, p in candidates if url]
     if profile == "walking":
-        return [
-            (settings.OSRM_WALKING_URL.rstrip("/"), "foot"),
-            (settings.OSRM_BASE_URL.rstrip("/"), "foot"),
-        ]
-    return [
-        (settings.OSRM_CYCLING_URL.rstrip("/"), "bike"),
-        (settings.OSRM_BASE_URL.rstrip("/"), "bike"),
-    ]
+        candidates = []
+        if settings.OSRM_WALKING_URL.strip():
+            candidates.append((settings.OSRM_WALKING_URL.rstrip("/"), "foot"))
+        # Only fall back to OSRM_BASE_URL if it is a custom/self-hosted server, never the car-only public demo
+        if settings.OSRM_BASE_URL.strip() and not _is_public_project_osrm_demo(settings.OSRM_BASE_URL):
+            candidates.append((settings.OSRM_BASE_URL.rstrip("/"), "foot"))
+        return candidates
+    candidates = []
+    if settings.OSRM_CYCLING_URL.strip():
+        candidates.append((settings.OSRM_CYCLING_URL.rstrip("/"), "bike"))
+    if settings.OSRM_BASE_URL.strip() and not _is_public_project_osrm_demo(settings.OSRM_BASE_URL):
+        candidates.append((settings.OSRM_BASE_URL.rstrip("/"), "bike"))
+    return candidates
 
 
 def _parse_osrm_route(raw_route: dict, profile: RouteProfile, index: int) -> RouteOption:
@@ -131,8 +141,18 @@ async def calculate_routes(
             _parse_osrm_route(raw_route, profile, idx)
             for idx, raw_route in enumerate(payload.get("routes", []))
         ]
-        # Verify route actually corresponds to requested mode when router.project-osrm.org falls back
-        return parsed
+        valid_routes = [
+            route
+            for route in parsed
+            if isinstance(route.geometry, dict)
+            and route.geometry.get("type") == "LineString"
+            and isinstance(route.geometry.get("coordinates"), list)
+            and len(route.geometry["coordinates"]) >= 2
+        ]
+        if not valid_routes:
+            last_error = "Routing provider returned empty or invalid route geometry"
+            continue
+        return valid_routes
 
     raise RuntimeError(
         f"Unable to calculate {profile} route between origin and destination ({last_error or 'routing unavailable'})."

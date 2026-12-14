@@ -7,7 +7,7 @@ import {
   updateNavigationTelemetry,
 } from "@/services/routeService";
 import { useNavStore } from "@/stores/useNavStore";
-import type { Coordinate, RouteProfile } from "@/types/navigation";
+import type { Coordinate, LocationSelection, RouteProfile } from "@/types/navigation";
 import { haversineDistanceM } from "@/utils/geo";
 
 export function speakText(text: string, language: "en" | "ta", muted: boolean) {
@@ -32,6 +32,7 @@ export function useNavigation() {
   const lastSpokenInstructionRef = useRef<string | null>(null);
 
   const currentFix = useNavStore((s) => s.currentFix);
+  const originMode = useNavStore((s) => s.originMode);
   const selectedOrigin = useNavStore((s) => s.selectedOrigin);
   const selectedDestination = useNavStore((s) => s.selectedDestination);
   const travelProfile = useNavStore((s) => s.travelProfile);
@@ -40,12 +41,10 @@ export function useNavigation() {
   const consentSaveHistory = useNavStore((s) => s.consentSaveHistory);
   const language = useNavStore((s) => s.language);
   const voiceMuted = useNavStore((s) => s.voiceMuted);
-  const mapConfig = useNavStore((s) => s.mapConfig);
 
   const setRoutes = useNavStore((s) => s.setRoutes);
   const setNavigationState = useNavStore((s) => s.setNavigationState);
   const resetNavigation = useNavStore((s) => s.resetNavigation);
-  const flyTo = useNavStore((s) => s.flyTo);
 
   // WebSocket listener for real-time server events
   useEffect(() => {
@@ -78,22 +77,48 @@ export function useNavigation() {
   }, [setNavigationState]);
 
   const getEffectiveOrigin = useCallback((): Coordinate | null => {
-    if (selectedOrigin) return selectedOrigin.coord;
-    if (currentFix) return { lat: currentFix.lat, lon: currentFix.lon };
-    return mapConfig?.default_center ?? null;
-  }, [currentFix, mapConfig?.default_center, selectedOrigin]);
+    const state = useNavStore.getState();
+    if (state.originMode === "my_location") {
+      return state.currentFix
+        ? { lat: state.currentFix.lat, lon: state.currentFix.lon }
+        : null;
+    }
+    return state.selectedOrigin?.coord ?? null;
+  }, []);
 
   const planRoute = useCallback(
-    async (dest?: { label: string; coord: Coordinate }, profileOverride?: RouteProfile) => {
-      const target = dest ?? selectedDestination;
-      const origin = getEffectiveOrigin();
-      if (!target || !origin) {
+    async (
+      dest?: LocationSelection,
+      profileOverride?: RouteProfile,
+      originOverride?: LocationSelection
+    ) => {
+      const state = useNavStore.getState();
+      const target = dest ?? state.selectedDestination;
+      const origin =
+        originOverride?.coord ??
+        (state.originMode === "my_location"
+          ? state.currentFix
+            ? { lat: state.currentFix.lat, lon: state.currentFix.lon }
+            : null
+          : state.selectedOrigin?.coord ?? null);
+
+      if (!target) {
         setNavigationState({
-          navigationError: "Select a destination and enable GPS (or set a starting location) first.",
+          navigationError: "Select a destination first.",
         });
         return;
       }
-      const profile = profileOverride ?? travelProfile;
+      if (!origin) {
+        const msg =
+          state.originMode === "my_location"
+            ? state.gpsError ||
+              "Current GPS location is unavailable. Grant GPS permission or enter a starting address."
+            : "Select or enter a valid starting position first.";
+        setNavigationState({ navigationError: msg });
+        return;
+      }
+
+      const profile = profileOverride ?? state.travelProfile;
       setNavigationState({ navigationError: null });
       try {
         const res = await calculateRoute(origin, target.coord, profile, true);
@@ -103,29 +128,62 @@ export function useNavigation() {
           navigationStatus: "preview",
           navigationError: null,
         });
-        flyTo(target.coord.lat, target.coord.lon, 14);
       } catch (err) {
         setNavigationState({
           navigationError: err instanceof Error ? err.message : "Failed to compute route.",
         });
       }
     },
-    [flyTo, getEffectiveOrigin, selectedDestination, setNavigationState, setRoutes, travelProfile]
+    [setNavigationState, setRoutes]
   );
 
+  const swapLocations = useCallback(async () => {
+    const state = useNavStore.getState();
+    const effectiveOrigin: LocationSelection | null =
+      state.originMode === "my_location"
+        ? state.currentFix
+          ? {
+              label: "My Current Location",
+              coord: { lat: state.currentFix.lat, lon: state.currentFix.lon },
+            }
+          : state.selectedOrigin
+        : state.selectedOrigin;
+
+    const prevDest = state.selectedDestination;
+
+    state.swapOriginAndDestination();
+
+    // Recalculate only when both swapped positions are valid
+    if (prevDest && effectiveOrigin) {
+      await planRoute(effectiveOrigin, state.travelProfile, prevDest);
+    } else {
+      setRoutes(null, []);
+      setNavigationState({ navigationStatus: "idle", navigationError: null });
+    }
+  }, [planRoute, setNavigationState, setRoutes]);
+
   const confirmAndStartNavigation = useCallback(async () => {
+    const state = useNavStore.getState();
     const origin = getEffectiveOrigin();
-    if (!origin || !selectedDestination) {
-      setNavigationState({ navigationError: "Destination and starting location are required." });
+    const dest = state.selectedDestination;
+    if (!origin || !dest) {
+      setNavigationState({
+        navigationError: "Both a valid starting position and destination are required.",
+      });
       return;
     }
+    const originLabel =
+      state.originMode === "my_location"
+        ? "My Current Location"
+        : state.selectedOrigin?.label ?? "Starting Position";
+
     try {
       const res = await startNavigationSession({
         origin,
-        destination: selectedDestination.coord,
-        profile: travelProfile,
-        originLabel: selectedOrigin?.label ?? "Current GPS",
-        destinationLabel: selectedDestination.label,
+        destination: dest.coord,
+        profile: state.travelProfile,
+        originLabel,
+        destinationLabel: dest.label,
         confirmed: true,
         consentSaveHistory,
       });
@@ -150,17 +208,7 @@ export function useNavigation() {
         navigationError: err instanceof Error ? err.message : "Failed to start navigation.",
       });
     }
-  }, [
-    consentSaveHistory,
-    getEffectiveOrigin,
-    language,
-    selectedDestination,
-    selectedOrigin?.label,
-    setNavigationState,
-    setRoutes,
-    travelProfile,
-    voiceMuted,
-  ]);
+  }, [consentSaveHistory, getEffectiveOrigin, language, setNavigationState, setRoutes, voiceMuted]);
 
   const stopNavigation = useCallback(async () => {
     if (navigationSessionId) {
@@ -233,8 +281,13 @@ export function useNavigation() {
 
   return {
     planRoute,
+    swapLocations,
     confirmAndStartNavigation,
     stopNavigation,
     getEffectiveOrigin,
+    originMode,
+    selectedOrigin,
+    selectedDestination,
+    travelProfile,
   };
 }

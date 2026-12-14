@@ -1,14 +1,16 @@
 import { create } from "zustand";
 import type {
   ChatMessageItem,
-  Coordinate,
   GeocodingResult,
   GpsFix,
   GpsTrackingStatus,
   ImagerySearchResponse,
+  LocationSelection,
   MapConfig,
+  MapPickTarget,
   MapStyleName,
   NavigationStatus,
+  OriginMode,
   PendingConfirmationAction,
   PlaceCategory,
   PlaceItem,
@@ -41,11 +43,13 @@ interface NavState {
   consentSaveHistory: boolean;
   deviceHeadingDeg: number | null;
 
-  // Search & Destinations
+  // Search, Origin & Destinations
+  originMode: OriginMode;
+  mapPickTarget: MapPickTarget;
   searchQuery: string;
   searchResults: GeocodingResult[];
-  selectedOrigin: { label: string; coord: Coordinate } | null;
-  selectedDestination: { label: string; coord: Coordinate } | null;
+  selectedOrigin: LocationSelection | null;
+  selectedDestination: LocationSelection | null;
 
   // Routing & Navigation
   travelProfile: RouteProfile;
@@ -97,10 +101,13 @@ interface NavState {
   setConsentSaveHistory: (consent: boolean) => void;
   setDeviceHeadingDeg: (heading: number | null) => void;
 
+  setOriginMode: (mode: OriginMode) => void;
+  setMapPickTarget: (target: MapPickTarget) => void;
   setSearchQuery: (q: string) => void;
   setSearchResults: (results: GeocodingResult[]) => void;
-  setSelectedOrigin: (origin: { label: string; coord: Coordinate } | null) => void;
-  setSelectedDestination: (dest: { label: string; coord: Coordinate } | null) => void;
+  setSelectedOrigin: (origin: LocationSelection | null) => void;
+  setSelectedDestination: (dest: LocationSelection | null) => void;
+  swapOriginAndDestination: () => void;
 
   setTravelProfile: (profile: RouteProfile) => void;
   setRoutes: (primary: RouteOption | null, alternatives?: RouteOption[]) => void;
@@ -147,6 +154,8 @@ export const useNavStore = create<NavState>((set) => ({
   consentSaveHistory: false,
   deviceHeadingDeg: null,
 
+  originMode: "my_location",
+  mapPickTarget: null,
   searchQuery: "",
   searchResults: [],
   selectedOrigin: null,
@@ -223,10 +232,28 @@ export const useNavStore = create<NavState>((set) => ({
   setConsentSaveHistory: (consent) => set({ consentSaveHistory: consent }),
   setDeviceHeadingDeg: (heading) => set({ deviceHeadingDeg: heading }),
 
+  setOriginMode: (mode) => set({ originMode: mode }),
+  setMapPickTarget: (target) => set({ mapPickTarget: target }),
   setSearchQuery: (q) => set({ searchQuery: q }),
   setSearchResults: (results) => set({ searchResults: results }),
   setSelectedOrigin: (origin) => set({ selectedOrigin: origin }),
   setSelectedDestination: (dest) => set({ selectedDestination: dest }),
+  swapOriginAndDestination: () =>
+    set((state) => {
+      const effectiveOrigin: LocationSelection | null =
+        state.originMode === "my_location"
+          ? state.currentFix
+            ? { label: "My Current Location", coord: { lat: state.currentFix.lat, lon: state.currentFix.lon } }
+            : state.selectedOrigin
+          : state.selectedOrigin;
+      const prevDest = state.selectedDestination;
+      return {
+        originMode: "search",
+        selectedOrigin: prevDest,
+        selectedDestination: effectiveOrigin,
+        mapPickTarget: null,
+      };
+    }),
 
   setTravelProfile: (profile) => set({ travelProfile: profile }),
   setRoutes: (primary, alternatives = []) =>

@@ -12,6 +12,9 @@ class ChatMessage(BaseModel):
 class ClientContext(BaseModel):
     current_location: Optional[Coordinate] = None
     gps_accuracy_m: Optional[float] = None
+    origin_mode: Literal["my_location", "search", "map_pick"] = "my_location"
+    active_origin_label: Optional[str] = None
+    active_origin: Optional[Coordinate] = None
     visualization_mode: Literal["2d", "3d_globe", "3d_city"] = "2d"
     active_session_id: Optional[str] = None
     navigation_status: Literal["idle", "preview", "navigating", "rerouted", "arrived", "stopped"] = "idle"

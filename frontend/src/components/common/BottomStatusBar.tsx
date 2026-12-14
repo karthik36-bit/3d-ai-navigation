@@ -1,5 +1,6 @@
-import { Activity, Clock, Gauge, Navigation, Radar, Route } from "lucide-react";
+import { Activity, Clock, Compass, Gauge, Info, Navigation, Radar, Route } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { BACKGROUND_GPS_LIMITATION_NOTE } from "@/services/gpsService";
 import { useNavStore } from "@/stores/useNavStore";
 import {
   formatDistance,
@@ -9,6 +10,7 @@ import {
 
 export function BottomStatusBar() {
   const currentFix = useNavStore((s) => s.currentFix);
+  const deviceHeadingDeg = useNavStore((s) => s.deviceHeadingDeg);
   const gpsStatus = useNavStore((s) => s.gpsStatus);
   const gpsError = useNavStore((s) => s.gpsError);
   const remainingDistanceM = useNavStore((s) => s.remainingDistanceM);
@@ -23,6 +25,8 @@ export function BottomStatusBar() {
       ? "danger"
       : "muted";
 
+  const effectiveHeading = currentFix?.heading ?? deviceHeadingDeg;
+
   return (
     <footer className="z-20 flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/90 bg-[#0b1120]/95 px-4 py-2 text-xs backdrop-blur">
       <div className="flex flex-wrap items-center gap-4">
@@ -33,6 +37,16 @@ export function BottomStatusBar() {
             {formatSpeedKmh(currentFix?.speed)}
           </span>
         </div>
+
+        {effectiveHeading != null && Number.isFinite(effectiveHeading) && (
+          <div className="hidden sm:flex items-center gap-1.5">
+            <Compass className="h-3.5 w-3.5 text-cyan-400" />
+            <span className="text-slate-400">Heading:</span>
+            <span className="font-semibold text-slate-100">
+              {Math.round(effectiveHeading)}°
+            </span>
+          </div>
+        )}
 
         <div className="flex items-center gap-1.5">
           <Route className="h-3.5 w-3.5 text-emerald-400" />
@@ -60,6 +74,14 @@ export function BottomStatusBar() {
       </div>
 
       <div className="flex items-center gap-2">
+        <span
+          title={BACKGROUND_GPS_LIMITATION_NOTE}
+          className="hidden lg:inline-flex items-center gap-1 text-[10px] text-slate-500 cursor-help"
+        >
+          <Info className="h-3 w-3" />
+          Foreground GPS
+        </span>
+
         <Badge variant={gpsVariant}>
           <Radar className="h-3 w-3" />
           {gpsStatus === "active" && currentFix

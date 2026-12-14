@@ -223,6 +223,18 @@ def test_ai_chat_missing_key_tamil_response(client, monkeypatch):
     assert data["language"] == "ta"
 
 
+def test_ai_chat_missing_key_english_response(client, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "")
+    resp = client.post(
+        "/api/ai/chat",
+        json={"message": "Navigate to Chennai", "context": {"language": "en"}},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["configured"] is False
+    assert "GROQ_API_KEY" in data["reply"]
+
+
 def test_build_system_prompt_handles_none_accuracy():
     from app.ai.prompts import build_system_prompt
     from app.schemas.assistant import ClientContext
@@ -231,4 +243,126 @@ def test_build_system_prompt_handles_none_accuracy():
         ClientContext(current_location=Coordinate(lat=13.0827, lon=80.2707), gps_accuracy_m=None)
     )
     assert "13.082700, 80.270700" in prompt
+
+
+def test_tool_execute_set_origin_preserves_destination_and_recalculates(client):
+    fake_route = RouteOption(
+        route_id="r_madurai_cbe",
+        profile="driving",
+        distance_m=210000.0,
+        duration_s=14400.0,
+        geometry={"type": "LineString", "coordinates": [[78.1198, 9.9252], [76.9558, 11.0168]]},
+        steps=[],
+        summary="NH83",
+    )
+    with patch("app.ai.tools.calculate_routes", new=AsyncMock(return_value=[fake_route])):
+        resp = client.post(
+            "/api/ai/tool-execute",
+            json={
+                "tool_name": "set_origin",
+                "arguments": {"lat": 9.9252, "lon": 78.1198, "label": "Madurai"},
+                "context": {
+                    "active_origin": {"lat": 9.9252, "lon": 78.1198},
+                    "active_destination": {"lat": 11.0168, "lon": 76.9558},
+                    "active_destination_label": "Coimbatore",
+                },
+            },
+        )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["success"] is True
+    assert data["data"]["origin_label"] == "Madurai"
+    assert data["data"]["destination_label"] == "Coimbatore"
+    assert data["data"]["route_recalculated"] is True
+    assert any(a["type"] == "set_origin" for a in data["ui_actions"])
+    assert any(a["type"] == "preview_route" for a in data["ui_actions"])
+
+
+def test_tool_execute_calculate_route_supports_explicit_trusted_origin(client):
+    fake_route = RouteOption(
+        route_id="r_explicit",
+        profile="driving",
+        distance_m=210000.0,
+        duration_s=14400.0,
+        geometry={"type": "LineString", "coordinates": [[78.1198, 9.9252], [76.9558, 11.0168]]},
+        steps=[],
+        summary="Madurai to Coimbatore",
+    )
+    with patch("app.ai.tools.calculate_routes", new=AsyncMock(return_value=[fake_route])):
+        resp = client.post(
+            "/api/ai/tool-execute",
+            json={
+                "tool_name": "calculate_route",
+                "arguments": {
+                    "origin_lat": 9.9252,
+                    "origin_lon": 78.1198,
+                    "origin_label": "Madurai",
+                    "destination_lat": 11.0168,
+                    "destination_lon": 76.9558,
+                    "destination_label": "Coimbatore",
+                },
+                "context": {
+                    "active_origin": {"lat": 9.9252, "lon": 78.1198},
+                    "active_destination": {"lat": 11.0168, "lon": 76.9558},
+                },
+            },
+        )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["success"] is True
+    assert data["data"]["origin_label"] == "Madurai"
+    assert data["data"]["destination_label"] == "Coimbatore"
+
+
+def test_tool_execute_swap_and_change_travel_mode(client):
+    fake_route = RouteOption(
+        route_id="r_walk",
+        profile="walking",
+        distance_m=1500.0,
+        duration_s=1200.0,
+        geometry={"type": "LineString", "coordinates": [[76.9558, 11.0168], [78.1198, 9.9252]]},
+        steps=[],
+        summary="Walk route",
+    )
+    with patch("app.ai.tools.calculate_routes", new=AsyncMock(return_value=[fake_route])):
+        swap_resp = client.post(
+            "/api/ai/tool-execute",
+            json={
+                "tool_name": "swap_origin_destination",
+                "arguments": {},
+                "context": {
+                    "origin_mode": "search",
+                    "active_origin": {"lat": 9.9252, "lon": 78.1198},
+                    "active_origin_label": "Madurai",
+                    "active_destination": {"lat": 11.0168, "lon": 76.9558},
+                    "active_destination_label": "Coimbatore",
+                },
+            },
+        )
+        assert swap_resp.status_code == 200
+        swap_data = swap_resp.json()
+        assert swap_data["success"] is True
+        assert swap_data["data"]["origin_label"] == "Coimbatore"
+        assert swap_data["data"]["destination_label"] == "Madurai"
+
+        mode_resp = client.post(
+            "/api/ai/tool-execute",
+            json={
+                "tool_name": "change_travel_mode",
+                "arguments": {"profile": "walking"},
+                "context": {
+                    "origin_mode": "search",
+                    "active_origin": {"lat": 9.9252, "lon": 78.1198},
+                    "active_origin_label": "Madurai",
+                    "active_destination": {"lat": 11.0168, "lon": 76.9558},
+                    "active_destination_label": "Coimbatore",
+                },
+            },
+        )
+        assert mode_resp.status_code == 200
+        mode_data = mode_resp.json()
+        assert mode_data["success"] is True
+        assert mode_data["data"]["profile"] == "walking"
+        assert mode_data["ui_actions"][0]["type"] == "change_travel_mode"
+
 

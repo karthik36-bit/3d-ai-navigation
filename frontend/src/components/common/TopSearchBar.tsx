@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Loader2, MapPin, Navigation, Search, X } from "lucide-react";
 import { Input } from "@/components/ui/input";
-import { searchLocations } from "@/services/gpsService";
+import { searchLocations } from "@/services/geocodingService";
 import { useNavStore } from "@/stores/useNavStore";
 import type { GeocodingResult } from "@/types/navigation";
 

@@ -17,15 +17,41 @@ from app.services.routing_service import calculate_routes
 logger = logging.getLogger(__name__)
 
 
-# --- Pydantic argument schemas for all 12 tools ---
+# --- Pydantic argument schemas for navigation tools ---
 
 class GetCurrentLocationArgs(BaseModel):
     pass
 
 
-class SearchDestinationArgs(BaseModel):
+class SearchLocationArgs(BaseModel):
     query: str = Field(..., min_length=1, max_length=256)
     limit: int = Field(default=5, ge=1, le=10)
+
+
+class SetOriginArgs(BaseModel):
+    use_current_location: bool = False
+    lat: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
+    lon: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
+    label: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_origin_input(self):
+        if not self.use_current_location:
+            if (self.lat is None) != (self.lon is None):
+                raise ValueError("Both lat and lon must be provided together.")
+            if self.lat is None or self.lon is None:
+                raise ValueError("Provide lat and lon or set use_current_location=true.")
+        return self
+
+
+class SetDestinationArgs(BaseModel):
+    lat: float = Field(..., ge=-90.0, le=90.0)
+    lon: float = Field(..., ge=-180.0, le=180.0)
+    label: Optional[str] = None
+
+
+class SwapOriginDestinationArgs(BaseModel):
+    pass
 
 
 class CalculateRouteArgs(BaseModel):
@@ -34,7 +60,8 @@ class CalculateRouteArgs(BaseModel):
     destination_label: Optional[str] = None
     origin_lat: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
     origin_lon: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
-    profile: RouteProfile = "driving"
+    origin_label: Optional[str] = None
+    profile: Optional[RouteProfile] = None
 
     @model_validator(mode="after")
     def validate_origin_pair(self):
@@ -62,12 +89,16 @@ class GetRouteInformationArgs(BaseModel):
 
 
 class GetAlternativeRoutesArgs(BaseModel):
+    origin_lat: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
+    origin_lon: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
     destination_lat: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
     destination_lon: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
     profile: Optional[RouteProfile] = None
 
     @model_validator(mode="after")
-    def validate_destination_pair(self):
+    def validate_pairs(self):
+        if (self.origin_lat is None) != (self.origin_lon is None):
+            raise ValueError("Both origin_lat and origin_lon must be provided together.")
         if (self.destination_lat is None) != (self.destination_lon is None):
             raise ValueError("Both destination_lat and destination_lon must be provided together.")
         return self
@@ -101,6 +132,10 @@ class FindStreetviewImageryArgs(BaseModel):
         return self
 
 
+class ChangeTravelModeArgs(BaseModel):
+    profile: RouteProfile
+
+
 class ChangeVisualizationModeArgs(BaseModel):
     mode: Literal["2d", "3d_globe", "3d_city"]
 
@@ -127,19 +162,19 @@ GROQ_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_current_location",
-            "description": "Return the user's current GPS coordinates and accuracy if live GPS tracking is active.",
+            "description": "Return the user's current GPS coordinates and accuracy if live GPS tracking is active and permitted.",
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
     {
         "type": "function",
         "function": {
-            "name": "search_destination",
-            "description": "Search for a real place, landmark, or address using Geoapify. For destination requests, search before using any coordinates.",
+            "name": "search_location",
+            "description": "Search for a real place, city, landmark, or address using Geoapify. Always search before using any coordinates.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Address or place name to search"},
+                    "query": {"type": "string", "description": "Address, city, or place name to search"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 10},
                 },
                 "required": ["query"],
@@ -149,27 +184,49 @@ GROQ_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "calculate_route",
-            "description": "Calculate a route from origin (or current GPS location) to a destination via OSRM.",
+            "name": "set_origin",
+            "description": "Set the route starting position either to the user's current GPS location (use_current_location=true) or to coordinates returned by search_location.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "destination_lat": {"type": "number"},
-                    "destination_lon": {"type": "number"},
-                    "destination_label": {"type": "string"},
-                    "origin_lat": {"type": "number"},
-                    "origin_lon": {"type": "number"},
-                    "profile": {"type": "string", "enum": ["driving", "walking", "cycling"]},
+                    "use_current_location": {"type": "boolean"},
+                    "lat": {"type": "number"},
+                    "lon": {"type": "number"},
+                    "label": {"type": "string"},
                 },
-                "required": ["destination_lat", "destination_lon"],
+                "required": [],
             },
         },
     },
     {
         "type": "function",
         "function": {
+            "name": "set_destination",
+            "description": "Set the route destination to coordinates returned by search_location.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "lat": {"type": "number"},
+                    "lon": {"type": "number"},
+                    "label": {"type": "string"},
+                },
+                "required": ["lat", "lon"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "swap_origin_destination",
+            "description": "Swap the current starting position (origin) and destination and recalculate the route if both are valid.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "find_nearby_places",
-            "description": "Find real nearby places by category around current GPS or specified coordinates. Never guess coordinates; geocode a named city first.",
+            "description": "Find real nearby places by category around current GPS or specified Geoapify-searched coordinates. Never guess coordinates.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -199,8 +256,28 @@ GROQ_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "calculate_route",
+            "description": "Calculate a route from explicit origin (or active origin / current GPS) to a destination via OSRM.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "destination_lat": {"type": "number"},
+                    "destination_lon": {"type": "number"},
+                    "destination_label": {"type": "string"},
+                    "origin_lat": {"type": "number"},
+                    "origin_lon": {"type": "number"},
+                    "origin_label": {"type": "string"},
+                    "profile": {"type": "string", "enum": ["driving", "walking", "cycling"]},
+                },
+                "required": ["destination_lat", "destination_lon"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "get_route_information",
-            "description": "Get active destination, remaining distance, estimated remaining duration, and status.",
+            "description": "Get active origin, destination, distance, estimated duration, travel mode, and navigation status.",
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
@@ -208,10 +285,12 @@ GROQ_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_alternative_routes",
-            "description": "Calculate alternative routes between current GPS location and active/specified destination.",
+            "description": "Calculate alternative routes between the active origin (or current GPS) and active/specified destination.",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "origin_lat": {"type": "number"},
+                    "origin_lon": {"type": "number"},
                     "destination_lat": {"type": "number"},
                     "destination_lon": {"type": "number"},
                     "profile": {"type": "string", "enum": ["driving", "walking", "cycling"]},
@@ -223,45 +302,14 @@ GROQ_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "detect_route_deviation",
-            "description": "Check whether the current GPS location has deviated from the active route.",
+            "name": "change_travel_mode",
+            "description": "Change the active travel mode between driving, walking, and cycling, recalculating the route if origin and destination are set.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "threshold_m": {"type": "number", "minimum": 10, "maximum": 500},
+                    "profile": {"type": "string", "enum": ["driving", "walking", "cycling"]},
                 },
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "check_3d_coverage",
-            "description": "Check Cesium 3D terrain, OSM Buildings, and Mapillary configuration for a coordinate.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "lat": {"type": "number"},
-                    "lon": {"type": "number"},
-                },
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "find_streetview_imagery",
-            "description": "Search Mapillary captured street-level photographs near coordinates or current GPS.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "lat": {"type": "number"},
-                    "lon": {"type": "number"},
-                    "radius_m": {"type": "integer", "minimum": 25, "maximum": 2000},
-                },
-                "required": [],
+                "required": ["profile"],
             },
         },
     },
@@ -283,10 +331,7 @@ GROQ_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "start_navigation",
-            "description": (
-                "Calculate a route preview to a destination. Navigation is never started by this tool; "
-                "the frontend must wait for the user to confirm using its confirmation button."
-            ),
+            "description": "Preview route and ask user to confirm starting navigation.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -311,7 +356,11 @@ GROQ_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
 
 TOOL_SCHEMA_MAP = {
     "get_current_location": GetCurrentLocationArgs,
-    "search_destination": SearchDestinationArgs,
+    "search_location": SearchLocationArgs,
+    "search_destination": SearchLocationArgs,  # Backward-compatible alias
+    "set_origin": SetOriginArgs,
+    "set_destination": SetDestinationArgs,
+    "swap_origin_destination": SwapOriginDestinationArgs,
     "calculate_route": CalculateRouteArgs,
     "find_nearby_places": FindNearbyPlacesArgs,
     "get_route_information": GetRouteInformationArgs,
@@ -319,10 +368,29 @@ TOOL_SCHEMA_MAP = {
     "detect_route_deviation": DetectRouteDeviationArgs,
     "check_3d_coverage": Check3DCoverageArgs,
     "find_streetview_imagery": FindStreetviewImageryArgs,
+    "change_travel_mode": ChangeTravelModeArgs,
     "change_visualization_mode": ChangeVisualizationModeArgs,
     "start_navigation": StartNavigationArgs,
     "stop_navigation": StopNavigationArgs,
 }
+
+
+def _coords_match(a: Optional[Coordinate], b: Coordinate) -> bool:
+    return (
+        a is not None
+        and abs(a.lat - b.lat) <= 0.00001
+        and abs(a.lon - b.lon) <= 0.00001
+    )
+
+
+def _resolve_effective_origin(context: ClientContext) -> tuple[Optional[Coordinate], Optional[str]]:
+    if context.origin_mode == "my_location":
+        if context.current_location is not None:
+            return context.current_location, context.active_origin_label or "My Current Location"
+        return None, None
+    if context.active_origin is not None:
+        return context.active_origin, context.active_origin_label or "Starting Position"
+    return None, None
 
 
 async def execute_validated_tool(
@@ -350,23 +418,24 @@ async def execute_validated_tool(
         )
 
     try:
-        trusted = [context.active_destination, context.pending_destination]
+        trusted: List[Optional[Coordinate]] = [
+            context.current_location,
+            context.active_origin,
+            context.active_destination,
+            context.pending_destination,
+        ]
         trusted.extend(trusted_destinations or [])
 
-        def is_trusted_destination(coordinate: Coordinate) -> bool:
-            return any(
-                candidate is not None
-                and abs(candidate.lat - coordinate.lat) <= 0.00001
-                and abs(candidate.lon - coordinate.lon) <= 0.00001
-                for candidate in trusted
-            )
+        def is_trusted_coordinate(coordinate: Coordinate) -> bool:
+            return any(_coords_match(candidate, coordinate) for candidate in trusted)
 
         if tool_name == "get_current_location":
             if context.current_location is None:
                 return ToolExecutionResult(
                     tool_name=tool_name,
                     success=False,
-                    error="Live GPS location is unavailable. Ask the user to enable GPS tracking.",
+                    error="Live GPS location is unavailable or permission was not granted. Ask the user to enable GPS or provide a starting address.",
+                    ui_actions=[{"type": "request_location"}],
                 )
             return ToolExecutionResult(
                 tool_name=tool_name,
@@ -375,11 +444,12 @@ async def execute_validated_tool(
                     "lat": context.current_location.lat,
                     "lon": context.current_location.lon,
                     "accuracy_m": context.gps_accuracy_m,
+                    "label": "My Current Location",
                 },
             )
 
-        if tool_name == "search_destination":
-            assert isinstance(args, SearchDestinationArgs)
+        if tool_name in ("search_location", "search_destination"):
+            assert isinstance(args, SearchLocationArgs)
             res = await search_places_or_addresses(
                 query=args.query,
                 limit=args.limit,
@@ -393,68 +463,232 @@ async def execute_validated_tool(
             return ToolExecutionResult(
                 tool_name=tool_name,
                 success=True,
-                data={"results": items, "count": len(items)},
+                data={"query": args.query, "results": items, "count": len(items), "message": res.message},
                 ui_actions=[
                     {"type": "set_search_results", "query": args.query, "results": items}
                 ],
             )
 
-        if tool_name == "calculate_route":
-            assert isinstance(args, CalculateRouteArgs)
-            if args.origin_lat is not None and context.current_location is not None:
-                if (
-                    abs(args.origin_lat - context.current_location.lat) > 0.00001
-                    or abs(args.origin_lon - context.current_location.lon) > 0.00001
-                ):
+        if tool_name == "set_origin":
+            assert isinstance(args, SetOriginArgs)
+            if args.use_current_location:
+                if context.current_location is None:
                     return ToolExecutionResult(
                         tool_name=tool_name,
                         success=False,
-                        error="Origin coordinates must match the latest GPS location.",
+                        error="Live GPS location is unavailable. Ask the user for GPS permission or a manual starting address.",
+                        ui_actions=[{"type": "request_location"}],
                     )
-            elif args.origin_lat is not None and context.current_location is None:
+                origin_coord = context.current_location
+                origin_label = "My Current Location"
+                origin_mode = "my_location"
+            else:
+                assert args.lat is not None and args.lon is not None
+                origin_coord = Coordinate(lat=args.lat, lon=args.lon)
+                if not is_trusted_coordinate(origin_coord):
+                    return ToolExecutionResult(
+                        tool_name=tool_name,
+                        success=False,
+                        error="Origin coordinates must come from a Geoapify search result or current GPS.",
+                    )
+                origin_label = args.label or f"{origin_coord.lat:.5f}, {origin_coord.lon:.5f}"
+                origin_mode = "search"
+
+            ui_actions: List[Dict[str, Any]] = [
+                {
+                    "type": "set_origin",
+                    "origin": origin_coord.model_dump(),
+                    "origin_label": origin_label,
+                    "origin_mode": origin_mode,
+                }
+            ]
+            data: Dict[str, Any] = {
+                "origin": origin_coord.model_dump(),
+                "origin_label": origin_label,
+                "origin_mode": origin_mode,
+            }
+
+            existing_dest = context.active_destination or context.pending_destination
+            if existing_dest is not None:
+                routes = await calculate_routes(
+                    origin=origin_coord,
+                    destination=existing_dest,
+                    profile=context.active_profile,
+                    alternatives=True,
+                )
+                primary = routes[0]
+                dest_label = context.active_destination_label or context.pending_destination_label or primary.summary
+                data.update(
+                    {
+                        "route_recalculated": True,
+                        "distance_m": primary.distance_m,
+                        "duration_s": primary.duration_s,
+                        "profile": primary.profile,
+                        "destination_label": dest_label,
+                    }
+                )
+                ui_actions.append(
+                    {
+                        "type": "preview_route",
+                        "route": primary.model_dump(),
+                        "alternatives": [r.model_dump() for r in routes[1:]],
+                        "origin": origin_coord.model_dump(),
+                        "origin_label": origin_label,
+                        "origin_mode": origin_mode,
+                        "destination": existing_dest.model_dump(),
+                        "destination_label": dest_label,
+                    }
+                )
+
+            return ToolExecutionResult(
+                tool_name=tool_name,
+                success=True,
+                data=data,
+                ui_actions=ui_actions,
+            )
+
+        if tool_name == "set_destination":
+            assert isinstance(args, SetDestinationArgs)
+            dest_coord = Coordinate(lat=args.lat, lon=args.lon)
+            if not is_trusted_coordinate(dest_coord):
                 return ToolExecutionResult(
                     tool_name=tool_name,
                     success=False,
-                    error="Origin coordinates must come from the latest GPS location.",
+                    error="Destination coordinates must come from a Geoapify search result or a selected destination.",
                 )
-            origin = (
-                Coordinate(lat=args.origin_lat, lon=args.origin_lon)
-                if args.origin_lat is not None and args.origin_lon is not None
-                else context.current_location
+            dest_label = args.label or f"{dest_coord.lat:.5f}, {dest_coord.lon:.5f}"
+            return ToolExecutionResult(
+                tool_name=tool_name,
+                success=True,
+                data={
+                    "destination": dest_coord.model_dump(),
+                    "destination_label": dest_label,
+                },
+                ui_actions=[
+                    {
+                        "type": "set_destination",
+                        "destination": dest_coord.model_dump(),
+                        "destination_label": dest_label,
+                    }
+                ],
             )
+
+        if tool_name == "swap_origin_destination":
+            old_origin, old_origin_label = _resolve_effective_origin(context)
+            old_dest = context.active_destination or context.pending_destination
+            old_dest_label = context.active_destination_label or context.pending_destination_label
+            if old_origin is None or old_dest is None:
+                return ToolExecutionResult(
+                    tool_name=tool_name,
+                    success=False,
+                    error="Both a valid starting position and destination are required to swap.",
+                )
+
+            new_origin = old_dest
+            new_origin_label = old_dest_label or "Starting Position"
+            new_dest = old_origin
+            new_dest_label = old_origin_label or "Destination"
+
+            routes = await calculate_routes(
+                origin=new_origin,
+                destination=new_dest,
+                profile=context.active_profile,
+                alternatives=True,
+            )
+            primary = routes[0]
+            return ToolExecutionResult(
+                tool_name=tool_name,
+                success=True,
+                data={
+                    "origin": new_origin.model_dump(),
+                    "origin_label": new_origin_label,
+                    "destination": new_dest.model_dump(),
+                    "destination_label": new_dest_label,
+                    "distance_m": primary.distance_m,
+                    "duration_s": primary.duration_s,
+                    "profile": primary.profile,
+                },
+                ui_actions=[
+                    {
+                        "type": "swap_origin_destination",
+                        "origin": new_origin.model_dump(),
+                        "origin_label": new_origin_label,
+                        "origin_mode": "search",
+                        "destination": new_dest.model_dump(),
+                        "destination_label": new_dest_label,
+                        "route": primary.model_dump(),
+                        "alternatives": [r.model_dump() for r in routes[1:]],
+                    }
+                ],
+            )
+
+        if tool_name == "calculate_route":
+            assert isinstance(args, CalculateRouteArgs)
+            if args.origin_lat is not None and args.origin_lon is not None:
+                origin = Coordinate(lat=args.origin_lat, lon=args.origin_lon)
+                if not is_trusted_coordinate(origin):
+                    return ToolExecutionResult(
+                        tool_name=tool_name,
+                        success=False,
+                        error="Origin coordinates must come from a Geoapify search result or the latest GPS location.",
+                    )
+                origin_label = args.origin_label or (
+                    "My Current Location"
+                    if _coords_match(context.current_location, origin)
+                    else f"{origin.lat:.5f}, {origin.lon:.5f}"
+                )
+                origin_mode = "my_location" if _coords_match(context.current_location, origin) and context.origin_mode == "my_location" else "search"
+            else:
+                origin, origin_label = _resolve_effective_origin(context)
+                origin_mode = context.origin_mode
+
             if origin is None:
                 return ToolExecutionResult(
                     tool_name=tool_name,
                     success=False,
                     error="Origin coordinates are missing and live GPS is unavailable.",
                 )
+
             dest = Coordinate(lat=args.destination_lat, lon=args.destination_lon)
-            if not is_trusted_destination(dest):
+            if not is_trusted_coordinate(dest):
                 return ToolExecutionResult(
                     tool_name=tool_name,
                     success=False,
                     error="Destination coordinates must come from a Geoapify search result or a selected destination.",
                 )
-            routes = await calculate_routes(origin=origin, destination=dest, profile=args.profile, alternatives=False)
-            route_dict = routes[0].model_dump()
+
+            profile = args.profile or context.active_profile
+            routes = await calculate_routes(origin=origin, destination=dest, profile=profile, alternatives=True)
+            primary = routes[0]
+            route_dict = primary.model_dump()
+            dest_label = args.destination_label or primary.summary
+
             return ToolExecutionResult(
                 tool_name=tool_name,
                 success=True,
                 data={
-                    "route_summary": routes[0].summary,
-                    "distance_m": routes[0].distance_m,
-                    "duration_s": routes[0].duration_s,
-                    "profile": routes[0].profile,
-                    "destination_label": args.destination_label,
+                    "route_summary": primary.summary,
+                    "distance_m": primary.distance_m,
+                    "duration_s": primary.duration_s,
+                    "profile": primary.profile,
+                    "origin_label": origin_label,
+                    "origin": origin.model_dump(),
+                    "destination_label": dest_label,
                     "destination": dest.model_dump(),
+                    "steps_count": len(primary.steps),
+                    "alternatives_count": len(routes) - 1,
                     "traffic_aware": False,
                 },
                 ui_actions=[
                     {
                         "type": "preview_route",
                         "route": route_dict,
+                        "alternatives": [r.model_dump() for r in routes[1:]],
+                        "origin": origin.model_dump(),
+                        "origin_label": origin_label,
+                        "origin_mode": origin_mode,
                         "destination": dest.model_dump(),
-                        "destination_label": args.destination_label or routes[0].summary,
+                        "destination_label": dest_label,
                     }
                 ],
             )
@@ -470,16 +704,12 @@ async def execute_validated_tool(
                     error="Location is unavailable for nearby search. Enable GPS or provide coordinates.",
                 )
             requested_center = Coordinate(lat=lat, lon=lon)
-            if context.current_location is None or (
-                abs(context.current_location.lat - lat) > 0.00001
-                or abs(context.current_location.lon - lon) > 0.00001
-            ):
-                if not is_trusted_destination(requested_center):
-                    return ToolExecutionResult(
-                        tool_name=tool_name,
-                        success=False,
-                        error="Nearby search coordinates must come from current GPS or a Geoapify search result.",
-                    )
+            if not is_trusted_coordinate(requested_center):
+                return ToolExecutionResult(
+                    tool_name=tool_name,
+                    success=False,
+                    error="Nearby search coordinates must come from current GPS or a Geoapify search result.",
+                )
             res = await find_nearby_places(
                 lat=lat,
                 lon=lon,
@@ -505,15 +735,11 @@ async def execute_validated_tool(
                     error="There is no active or planned route.",
                 )
             straight_line_m = None
+            origin, origin_label = _resolve_effective_origin(context)
             dest = context.active_destination or context.pending_destination
-            if context.current_location and dest:
+            if origin and dest:
                 straight_line_m = round(
-                    haversine_distance_m(
-                        context.current_location.lat,
-                        context.current_location.lon,
-                        dest.lat,
-                        dest.lon,
-                    ),
+                    haversine_distance_m(origin.lat, origin.lon, dest.lat, dest.lon),
                     1,
                 )
             return ToolExecutionResult(
@@ -521,6 +747,8 @@ async def execute_validated_tool(
                 success=True,
                 data={
                     "navigation_status": context.navigation_status,
+                    "origin_mode": context.origin_mode,
+                    "origin_label": origin_label,
                     "destination_label": context.active_destination_label or context.pending_destination_label,
                     "remaining_distance_m": context.remaining_distance_m,
                     "remaining_duration_s": context.remaining_duration_s,
@@ -531,7 +759,17 @@ async def execute_validated_tool(
 
         if tool_name == "get_alternative_routes":
             assert isinstance(args, GetAlternativeRoutesArgs)
-            origin = context.current_location
+            if args.origin_lat is not None and args.origin_lon is not None:
+                origin = Coordinate(lat=args.origin_lat, lon=args.origin_lon)
+                if not is_trusted_coordinate(origin):
+                    return ToolExecutionResult(
+                        tool_name=tool_name,
+                        success=False,
+                        error="Origin coordinates must come from a Geoapify search result or current GPS.",
+                    )
+            else:
+                origin, _ = _resolve_effective_origin(context)
+
             dest = (
                 Coordinate(lat=args.destination_lat, lon=args.destination_lon)
                 if args.destination_lat is not None and args.destination_lon is not None
@@ -541,9 +779,9 @@ async def execute_validated_tool(
                 return ToolExecutionResult(
                     tool_name=tool_name,
                     success=False,
-                    error="Need both current GPS location and a destination to calculate alternative routes.",
+                    error="Need both a valid starting location and a destination to calculate alternative routes.",
                 )
-            if not is_trusted_destination(dest):
+            if not is_trusted_coordinate(dest):
                 return ToolExecutionResult(
                     tool_name=tool_name,
                     success=False,
@@ -568,6 +806,52 @@ async def execute_validated_tool(
                     ],
                 },
                 ui_actions=[{"type": "set_alternative_routes", "routes": serialized}],
+            )
+
+        if tool_name == "change_travel_mode":
+            assert isinstance(args, ChangeTravelModeArgs)
+            ui_actions: List[Dict[str, Any]] = [
+                {"type": "change_travel_mode", "profile": args.profile}
+            ]
+            data: Dict[str, Any] = {"profile": args.profile}
+
+            origin, origin_label = _resolve_effective_origin(context)
+            dest = context.active_destination or context.pending_destination
+            if origin is not None and dest is not None:
+                routes = await calculate_routes(
+                    origin=origin,
+                    destination=dest,
+                    profile=args.profile,
+                    alternatives=True,
+                )
+                primary = routes[0]
+                dest_label = context.active_destination_label or context.pending_destination_label or primary.summary
+                data.update(
+                    {
+                        "route_recalculated": True,
+                        "distance_m": primary.distance_m,
+                        "duration_s": primary.duration_s,
+                        "summary": primary.summary,
+                    }
+                )
+                ui_actions.append(
+                    {
+                        "type": "preview_route",
+                        "route": primary.model_dump(),
+                        "alternatives": [r.model_dump() for r in routes[1:]],
+                        "origin": origin.model_dump(),
+                        "origin_label": origin_label,
+                        "origin_mode": context.origin_mode,
+                        "destination": dest.model_dump(),
+                        "destination_label": dest_label,
+                    }
+                )
+
+            return ToolExecutionResult(
+                tool_name=tool_name,
+                success=True,
+                data=data,
+                ui_actions=ui_actions,
             )
 
         if tool_name == "detect_route_deviation":
@@ -618,14 +902,7 @@ async def execute_validated_tool(
                     success=False,
                     error="A current GPS position or selected destination is required to check 3D coverage.",
                 )
-            if args.lat is not None and not (
-                (
-                    context.current_location is not None
-                    and abs(context.current_location.lat - lat) <= 0.00001
-                    and abs(context.current_location.lon - lon) <= 0.00001
-                )
-                or is_trusted_destination(Coordinate(lat=lat, lon=lon))
-            ):
+            if args.lat is not None and not is_trusted_coordinate(Coordinate(lat=lat, lon=lon)):
                 return ToolExecutionResult(
                     tool_name=tool_name,
                     success=False,
@@ -660,16 +937,9 @@ async def execute_validated_tool(
                 return ToolExecutionResult(
                     tool_name=tool_name,
                     success=False,
-                    error="Coordinates are required to search Mapillary street-level imagery.",
+                    error="Coordinates are required to search street-level imagery.",
                 )
-            if args.lat is not None and not (
-                (
-                    context.current_location is not None
-                    and abs(context.current_location.lat - lat) <= 0.00001
-                    and abs(context.current_location.lon - lon) <= 0.00001
-                )
-                or is_trusted_destination(Coordinate(lat=lat, lon=lon))
-            ):
+            if args.lat is not None and not is_trusted_coordinate(Coordinate(lat=lat, lon=lon)):
                 return ToolExecutionResult(
                     tool_name=tool_name,
                     success=False,
@@ -707,6 +977,9 @@ async def execute_validated_tool(
 
         if tool_name == "start_navigation":
             assert isinstance(args, StartNavigationArgs)
+            origin, origin_label = _resolve_effective_origin(context)
+            origin_mode = context.origin_mode
+
             dest = (
                 Coordinate(lat=args.destination_lat, lon=args.destination_lon)
                 if args.destination_lat is not None and args.destination_lon is not None
@@ -719,13 +992,13 @@ async def execute_validated_tool(
                     success=False,
                     error="No destination selected. Search or choose a destination before starting navigation.",
                 )
-            if context.current_location is None:
+            if origin is None:
                 return ToolExecutionResult(
                     tool_name=tool_name,
                     success=False,
-                    error="Live GPS location is required to start turn-by-turn navigation.",
+                    error="Live GPS location or a selected starting position is required to start navigation.",
                 )
-            if not is_trusted_destination(dest):
+            if not is_trusted_coordinate(dest):
                 return ToolExecutionResult(
                     tool_name=tool_name,
                     success=False,
@@ -734,7 +1007,7 @@ async def execute_validated_tool(
 
             profile = args.profile or context.active_profile
             routes = await calculate_routes(
-                origin=context.current_location,
+                origin=origin,
                 destination=dest,
                 profile=profile,
                 alternatives=False,
@@ -746,6 +1019,8 @@ async def execute_validated_tool(
                 success=True,
                 data={
                     "requires_confirmation": True,
+                    "origin_label": origin_label,
+                    "origin": origin.model_dump(),
                     "destination_label": dest_label or routes[0].summary,
                     "destination": dest.model_dump(),
                     "distance_m": routes[0].distance_m,
@@ -756,6 +1031,9 @@ async def execute_validated_tool(
                     {
                         "type": "preview_route",
                         "route": route_dict,
+                        "origin": origin.model_dump(),
+                        "origin_label": origin_label,
+                        "origin_mode": origin_mode,
                         "destination": dest.model_dump(),
                         "destination_label": dest_label or routes[0].summary,
                         "requires_confirmation": True,

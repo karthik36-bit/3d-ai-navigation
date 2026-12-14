@@ -9,6 +9,15 @@ export type MapStyleName = "default" | "dark";
 
 export type RouteProfile = "driving" | "walking" | "cycling";
 
+export type OriginMode = "my_location" | "search" | "map_pick";
+
+export type MapPickTarget = "origin" | "destination" | null;
+
+export interface LocationSelection {
+  label: string;
+  coord: Coordinate;
+}
+
 export type SidebarSection =
   | "explore"
   | "world_3d"

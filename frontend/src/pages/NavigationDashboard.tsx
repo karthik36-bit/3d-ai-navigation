@@ -4,15 +4,16 @@ import { AIChatPanel } from "@/components/assistant/AIChatPanel";
 import { BottomStatusBar } from "@/components/common/BottomStatusBar";
 import { SettingsPanel } from "@/components/common/SettingsPanel";
 import { Sidebar } from "@/components/common/Sidebar";
-import { TopSearchBar } from "@/components/common/TopSearchBar";
 import { MapControls } from "@/components/map/MapControls";
 import { MapLibreMap } from "@/components/map/MapLibreMap";
 import { NavigationPanel } from "@/components/navigation/NavigationPanel";
+import { NavigationSearchPanel } from "@/components/navigation/NavigationSearchPanel";
 import { NearbyPlacesPanel } from "@/components/navigation/NearbyPlacesPanel";
 import { StreetViewPanel } from "@/components/streetview/StreetViewPanel";
 import { useGeolocation } from "@/hooks/useGeolocation";
 import { useHeading } from "@/hooks/useHeading";
 import { useNavigation } from "@/hooks/useNavigation";
+import { reverseGeocode } from "@/services/geocodingService";
 import { searchStreetImagery } from "@/services/imageryService";
 import { fetchMapConfig } from "@/services/mapService";
 import { useNavStore } from "@/stores/useNavStore";
@@ -33,10 +34,10 @@ const RIGHT_TABS: { id: RightPanelTab; label: string; icon: typeof Bot }[] = [
 ];
 
 export function NavigationDashboard() {
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const destinationInputRef = useRef<HTMLInputElement | null>(null);
   const { startTracking, stopTracking, requestCurrentLocation } = useGeolocation();
   useHeading();
-  const { planRoute, confirmAndStartNavigation, stopNavigation } = useNavigation();
+  const { planRoute, swapLocations, confirmAndStartNavigation, stopNavigation } = useNavigation();
 
   const visualizationMode = useNavStore((s) => s.visualizationMode);
   const sidebarSection = useNavStore((s) => s.sidebarSection);
@@ -46,7 +47,12 @@ export function NavigationDashboard() {
   const rightPanelOpen = useNavStore((s) => s.rightPanelOpen);
   const setRightPanelOpen = useNavStore((s) => s.setRightPanelOpen);
   const setMapConfig = useNavStore((s) => s.setMapConfig);
+  const setOriginMode = useNavStore((s) => s.setOriginMode);
+  const setMapPickTarget = useNavStore((s) => s.setMapPickTarget);
+  const setSelectedOrigin = useNavStore((s) => s.setSelectedOrigin);
   const setSelectedDestination = useNavStore((s) => s.setSelectedDestination);
+  const setRoutes = useNavStore((s) => s.setRoutes);
+  const setNavigationState = useNavStore((s) => s.setNavigationState);
   const flyTo = useNavStore((s) => s.flyTo);
   const setImageryState = useNavStore((s) => s.setImageryState);
 
@@ -57,6 +63,63 @@ export function NavigationDashboard() {
         // MapLibre/Cesium continue with default centers even if backend is starting
       });
   }, [setMapConfig]);
+
+  // Attempt to obtain the user's current GPS location on application startup
+  useEffect(() => {
+    startTracking();
+  }, [startTracking]);
+
+  const handleSelectOrigin = async (item: GeocodingResult) => {
+    const origin = { label: item.name, coord: { lat: item.lat, lon: item.lon } };
+    setOriginMode("search");
+    setMapPickTarget(null);
+    setSelectedOrigin(origin);
+    const dest = useNavStore.getState().selectedDestination;
+    if (dest) {
+      setRightPanelTab("navigation");
+      await planRoute(dest, undefined, origin);
+    } else {
+      flyTo(item.lat, item.lon, 14);
+    }
+  };
+
+  const handleUseCurrentLocation = async () => {
+    setOriginMode("my_location");
+    setMapPickTarget(null);
+    try {
+      const fix = await requestCurrentLocation();
+      const origin = {
+        label: "My Current Location",
+        coord: { lat: fix.lat, lon: fix.lon },
+      };
+      setSelectedOrigin(origin);
+      flyTo(fix.lat, fix.lon, 15);
+      const dest = useNavStore.getState().selectedDestination;
+      if (dest) {
+        await planRoute(dest, undefined, origin);
+      }
+    } catch {
+      // Clear GPS permission/availability error is stored in gpsError and displayed in OriginSelector
+      setSelectedOrigin(null);
+    }
+  };
+
+  const handleToggleMapPickOrigin = () => {
+    const current = useNavStore.getState().mapPickTarget;
+    setMapPickTarget(current === "origin" ? null : "origin");
+  };
+
+  const handleClearOrigin = () => {
+    setSelectedOrigin(null);
+    setRoutes(null, []);
+    setNavigationState({ navigationStatus: "idle", navigationError: null });
+  };
+
+  const handleClearDestination = () => {
+    setSelectedDestination(null);
+    setRoutes(null, []);
+    setNavigationState({ navigationStatus: "idle", navigationError: null });
+  };
 
   const handleSelectGeocodedDestination = async (item: GeocodingResult) => {
     const dest = { label: item.name, coord: { lat: item.lat, lon: item.lon } };
@@ -88,6 +151,34 @@ export function NavigationDashboard() {
     }
   };
 
+  const handleMapClick = async (lat: number, lon: number) => {
+    const state = useNavStore.getState();
+    if (state.mapPickTarget === "origin") {
+      let label = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
+      try {
+        const rev = await reverseGeocode(lat, lon, state.language);
+        if (rev.results[0]) {
+          label = rev.results[0].name || rev.results[0].formatted_address || label;
+        }
+      } catch {
+        // Fallback to exact clicked coordinates when reverse geocoding is unavailable
+      }
+      const origin = { label, coord: { lat, lon } };
+      setOriginMode("map_pick");
+      setMapPickTarget(null);
+      setSelectedOrigin(origin);
+      if (state.selectedDestination) {
+        setRightPanelTab("navigation");
+        await planRoute(state.selectedDestination, undefined, origin);
+      }
+      return;
+    }
+
+    if (state.rightPanelTab === "streetview") {
+      void handleInspectImagery(lat, lon);
+    }
+  };
+
   const handleRouteFromBuilding = async (lat: number, lon: number, label: string) => {
     const dest = { label, coord: { lat, lon } };
     setSelectedDestination(dest);
@@ -98,16 +189,22 @@ export function NavigationDashboard() {
   return (
     <div className="flex h-screen w-screen flex-col bg-[#090d16] text-slate-100 overflow-hidden">
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <Sidebar onFocusSearch={() => searchInputRef.current?.focus()} />
+        <Sidebar onFocusSearch={() => destinationInputRef.current?.focus()} />
 
         {/* Main interactive map area */}
         <main className="relative min-w-0 flex-1 bg-slate-950">
-          {/* Top Search Overlay */}
+          {/* Top Navigation Search Overlay (Starting Position + Swap + Destination) */}
           <div className="pointer-events-none absolute left-3 right-3 top-3 z-30 flex justify-center sm:justify-start sm:left-4 sm:top-16">
             <div className="pointer-events-auto w-full max-w-md">
-              <TopSearchBar
-                inputRef={searchInputRef}
+              <NavigationSearchPanel
+                destinationInputRef={destinationInputRef}
+                onSelectOrigin={handleSelectOrigin}
                 onSelectDestination={handleSelectGeocodedDestination}
+                onUseCurrentLocation={handleUseCurrentLocation}
+                onToggleMapPickOrigin={handleToggleMapPickOrigin}
+                onClearOrigin={handleClearOrigin}
+                onClearDestination={handleClearDestination}
+                onSwapLocations={() => void swapLocations()}
               />
             </div>
           </div>
@@ -115,13 +212,7 @@ export function NavigationDashboard() {
           <MapControls onStartGps={startTracking} onStopGps={stopTracking} />
 
           {visualizationMode === "2d" ? (
-            <MapLibreMap
-              onMapClick={(lat, lon) => {
-                if (useNavStore.getState().rightPanelTab === "streetview") {
-                  void handleInspectImagery(lat, lon);
-                }
-              }}
-            />
+            <MapLibreMap onMapClick={(lat, lon) => void handleMapClick(lat, lon)} />
           ) : (
             <Suspense
               fallback={

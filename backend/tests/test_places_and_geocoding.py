@@ -83,3 +83,15 @@ def test_nearby_places_success(client):
         )
         assert resp.status_code == 200
         assert resp.json()["places"][0]["name"] == "IndianOil Fuel Station"
+
+
+def test_geocoding_missing_key_handled_gracefully(client, monkeypatch):
+    monkeypatch.setenv("GEOAPIFY_API_KEY", "")
+    resp = client.get("/api/geocoding/search", params={"q": "Chennai"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["configured"] is False
+    assert data["success"] is False
+    assert data["results"] == []
+    assert "GEOAPIFY_API_KEY" in data["message"]
+
